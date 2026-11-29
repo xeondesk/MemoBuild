@@ -90,7 +90,7 @@ base64 = "0.21"
 fred = { version = "6", features = ["serde-json"] }
 aws-sdk-s3 = "0.35"
 aws-config = "0.57"
-google-cloud-storage = "0.14"
+google-cloud-storage = { version = "0.14", default-features = false, features = ["auth", "rustls-tls"] }
 prometheus-client = "0.22"
 opentelemetry = { version = "0.31", features = ["trace"] }
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
