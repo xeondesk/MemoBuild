@@ -1,12 +1,14 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+
 use crate::cache::HybridCache;
 use crate::graph::{Node, NodeKind, NodeMetadata};
 use crate::remote_exec::{ActionRequest, ActionResult, Digest, ExecutionMetadata, RemoteExecutor};
 use crate::sandbox::Sandbox;
-use anyhow::{Context, Result};
-use async_trait::async_trait;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
 
 pub struct WorkerNode {
     pub id: String,
@@ -61,7 +63,7 @@ impl RemoteExecutor for WorkerNode {
             .await
         {
             if let Ok(manifest) =
-                serde_json::from_slice::<crate::cache_utils::ArtifactManifest>(&manifest_data)
+                serde_json::from_slice::<crate::cache_utils_exe::ArtifactManifest>(&manifest_data)
             {
                 println!(
                     "   📥 [Worker {}] Reconstructing {} files...",

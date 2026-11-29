@@ -1,7 +1,9 @@
-use crate::dashboard::metrics::{BuildEvent, BuildObserver};
-use crate::remote_cache::RemoteCache;
 use std::sync::Arc;
+
 use tokio::sync::broadcast;
+
+use crate::cache::RemoteCache;
+use crate::dashboard::{BuildEvent, BuildObserver};
 
 pub struct BroadcastObserver {
     tx: broadcast::Sender<BuildEvent>,

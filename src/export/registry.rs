@@ -1,9 +1,10 @@
-use crate::export::manifest::OCIManifest;
+use std::fs;
+use std::path::Path;
+
 use anyhow::{Context, Result};
 use reqwest::blocking::Client;
 
-use std::fs;
-use std::path::Path;
+use crate::export::manifest::OCIManifest;
 
 pub struct RegistryClient {
     client: Client,
@@ -34,6 +35,8 @@ impl RegistryClient {
 
     /// Push an OCI layout directory to the registry
     pub fn push(&self, layout_dir: &Path) -> Result<()> {
+        let _span = crate::oci_span!("push", &self.base_url, 0); // layer_count will be updated
+
         println!("🚀 Pushing image to {}/{}...", self.base_url, self.repo);
 
         // 1. Read index.json to find the manifest
@@ -170,7 +173,7 @@ impl RegistryClient {
     fn upload_blob(&self, digest: &str, path: &Path) -> Result<()> {
         // Check if blob exists first (cross-repo mount or just skip)
         if self.blob_exists(digest)? {
-            println!("   (skip blob: {} already exists)", &status_hash(digest));
+            println!("   (skip blob: {} already exists)", status_hash(digest));
             return Ok(());
         }
 
