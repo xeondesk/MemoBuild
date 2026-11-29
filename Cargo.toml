@@ -13,10 +13,6 @@ members = [
     "crates/memobuild-cli",
 ]
 
-[workspace.package]
-edition = "2021"
-license = "MIT"
-
 [workspace.lints.rust]
 unsafe_code = "warn"
 
@@ -30,7 +26,6 @@ edition = "2021"
 description = "A high-performance incremental build system with smart caching and OCI image support"
 license = "MIT"
 repository = "https://github.com/nrelab/MemoBuild"
-homepage = "https://github.com/nrelab/MemoBuild"
 keywords = ["build-system", "caching", "docker", "incremental", "oci"]
 categories = ["development-tools", "command-line-utilities"]
 
@@ -39,7 +34,6 @@ memobuild-core = { path = "crates/memobuild-core" }
 memobuild-observability = { path = "crates/memobuild-observability" }
 memobuild-cache = { path = "crates/memobuild-cache" }
 blake3 = "1"
-petgraph = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
@@ -66,7 +60,6 @@ async-trait = "0.1"
 oci-spec = "0.6"
 containerd-client = { version = "0.4", optional = true }
 tonic = { version = "0.14", optional = true, features = ["transport"] }
-tonic-reflection = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14" }
 tokio-stream = "0.1"
 prost = { version = "0.14", optional = true }
@@ -80,8 +73,6 @@ rustls = "0.21"
 rustls-pemfile = "1.0"
 axum-server = { version = "0.5", features = ["tls-rustls"] }
 rcgen = "0.11"
-tower_governor = "0.3"
-governor = "0.6"
 argon2 = "0.5"
 vaultrs = "0.7"
 base64 = "0.21"
@@ -89,8 +80,6 @@ base64 = "0.21"
 # Phase 2: Object storage + Redis + metrics
 fred = { version = "6", features = ["serde-json"] }
 aws-sdk-s3 = "0.35"
-aws-config = "0.57"
-google-cloud-storage = { version = "0.14", default-features = false, features = ["auth", "rustls-tls"] }
 prometheus-client = "0.22"
 opentelemetry = { version = "0.31", features = ["trace"] }
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
@@ -100,7 +89,6 @@ uuid = { version = "1", features = ["v4"] }
 
 colored = "3.1.1"
 indicatif = "0.18.4"
-clap_complete = "4.5.66"
 kube = { version = "0.87", features = ["runtime", "derive"] }
 k8s-openapi = { version = "0.20", features = ["v1_28"] }
 
@@ -111,8 +99,8 @@ protobuf-src = "2.1"
 [features]
 default = ["remote-exec"]
 server = []
-containerd = ["containerd-client", "tonic", "tonic-reflection", "prost", "prost-types"]
-remote-exec = ["tonic", "tonic-reflection", "prost", "prost-types"]
+containerd = ["containerd-client", "tonic", "prost", "prost-types"]
+remote-exec = ["tonic", "prost", "prost-types"]
 
 [dev-dependencies]
 criterion = "0.8.2"
@@ -122,3 +110,6 @@ tempfile = "3"
 name = "core_bench"
 path = "benches/core_bench.rs"
 harness = false
+
+[lints]
+workspace = true

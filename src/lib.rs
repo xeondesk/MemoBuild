@@ -22,6 +22,9 @@ pub mod slsa;
 pub mod storage;
 pub mod verify;
 
+#[cfg(any(feature = "containerd", feature = "remote-exec"))]
+pub use prost_types;
+
 pub use memobuild_cache::{
     cache, cache_cluster, cache_redis, cache_utils_exe, metadata, remote_cache, scalable_db, tls,
 };
