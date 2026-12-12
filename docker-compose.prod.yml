@@ -5,7 +5,7 @@ services:
   memobuild-node1:
     build:
       context: .
-      dockerfile: Dockerfile.server
+      dockerfile: docker/Dockerfile.server
       args:
         TARGETARCH: amd64
     container_name: memobuild-node1
@@ -39,7 +39,7 @@ services:
   memobuild-node2:
     build:
       context: .
-      dockerfile: Dockerfile.server
+      dockerfile: docker/Dockerfile.server
       args:
         TARGETARCH: amd64
     container_name: memobuild-node2
@@ -73,7 +73,7 @@ services:
   memobuild-node3:
     build:
       context: .
-      dockerfile: Dockerfile.server
+      dockerfile: docker/Dockerfile.server
       args:
         TARGETARCH: amd64
     container_name: memobuild-node3

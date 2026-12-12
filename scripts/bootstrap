@@ -21,6 +21,8 @@
 #   MEMOBUILD_DRY_RUN=1            Same as --dry-run.
 #   MEMOBUILD_CHECK_ONLY=1         Same as --check.
 #   MEMOBUILD_SKIP_CARGO_AUDIT=1   Do not install cargo-audit.
+#   MEMOBUILD_MIN_FREE_GB=N        Minimum free GiB required (0 disables, default).
+#   MEMOBUILD_RUST_TOOLCHAIN=NAME  Rustup toolchain used by the setup steps (default stable).
 #   NO_COLOR=1                     Disable ANSI colours.
 
 set -euo pipefail
@@ -36,6 +38,8 @@ source "${SCRIPT_DIR}/lib/common.sh"
 
 PLATFORM_ARGS=()
 SKIP_LFS=0
+MIN_FREE_GB="${MIN_FREE_GB:-${MEMOBUILD_MIN_FREE_GB:-0}}"
+TOOLCHAIN="${TOOLCHAIN:-${MEMOBUILD_RUST_TOOLCHAIN:-stable}}"
 
 usage() {
     cat <<EOF
@@ -57,6 +61,8 @@ Environment overrides:
   MEMOBUILD_DRY_RUN=1            Same as --dry-run.
   MEMOBUILD_CHECK_ONLY=1         Same as --check.
   MEMOBUILD_SKIP_CARGO_AUDIT=1   Do not install cargo-audit.
+  MEMOBUILD_MIN_FREE_GB=N        Minimum free GiB required (0 disables, default).
+  MEMOBUILD_RUST_TOOLCHAIN=NAME  Rustup toolchain used by the setup steps (default stable).
   NO_COLOR=1                     Disable ANSI colours.
 EOF
 }
@@ -68,6 +74,108 @@ detect_platform() {
         MINGW64_NT* | MSYS_NT* | CYGWIN*) printf 'windows\n' ;;
         *) printf 'unknown\n' ;;
     esac
+}
+
+# --------------------------------------------------
+# Disk space validation
+# --------------------------------------------------
+
+check_disk_space() {
+    mb_log "Checking available disk space..."
+
+    if [[ ! "$MIN_FREE_GB" =~ ^[0-9]+$ ]]; then
+        mb_error "MIN_FREE_GB must be a non-negative integer."
+        exit 1
+    fi
+
+    if (( MIN_FREE_GB == 0 )); then
+        mb_warn "Disk-space validation disabled."
+        return
+    fi
+
+    local available_kb
+    local required_kb
+
+    available_kb="$(
+        df -Pk "${REPO_ROOT}" | awk 'NR == 2 { print $4 }'
+    )"
+
+    [[ "$available_kb" =~ ^[0-9]+$ ]] ||
+        { mb_error "Unable to determine available disk space."; exit 1; }
+
+    required_kb=$((MIN_FREE_GB * 1024 * 1024))
+
+    local available_gb=$((available_kb / 1024 / 1024))
+
+    mb_log "Available space: ${available_gb} GiB"
+    mb_log "Minimum required: ${MIN_FREE_GB} GiB"
+
+    if (( available_kb < required_kb )); then
+        mb_error "Insufficient disk space."
+        mb_error "Available: ${available_gb} GiB"
+        mb_error "Required: ${MIN_FREE_GB} GiB"
+
+        echo
+        echo "Run the disk audit:"
+        echo "  bash scripts/disk-audit.sh"
+        echo
+        echo "Review cleanup options before removing anything."
+
+        exit 2
+    fi
+
+    mb_ok "Disk-space validation passed."
+}
+
+# --------------------------------------------------
+# Install required Rust components
+# --------------------------------------------------
+
+install_components() {
+    mb_log "Ensuring required Rust components are installed..."
+
+    mb_run rustup component add \
+        rustfmt \
+        clippy \
+        --toolchain "${TOOLCHAIN}"
+
+    mb_ok "Rust components are available."
+}
+
+# --------------------------------------------------
+# Verify Rust installation
+# --------------------------------------------------
+
+verify_toolchain() {
+    mb_log "Verifying Rust installation..."
+
+    rustc "+${TOOLCHAIN}" --version
+    cargo "+${TOOLCHAIN}" --version
+
+    rustup component list --toolchain "${TOOLCHAIN}" --installed
+
+    mb_ok "Rust installation verified."
+}
+
+# --------------------------------------------------
+# Bootstrap dependencies
+# --------------------------------------------------
+
+bootstrap_dependencies() {
+    mb_log "Fetching locked Cargo dependencies..."
+
+    mb_run cargo "+${TOOLCHAIN}" fetch --locked
+
+    mb_ok "Cargo dependencies fetched."
+
+    mb_log "Running locked workspace check..."
+
+    mb_run cargo "+${TOOLCHAIN}" check \
+        --workspace \
+        --all-targets \
+        --locked
+
+    mb_ok "Workspace dependency check completed."
 }
 
 while (( $# > 0 )); do
@@ -99,6 +207,8 @@ while (( $# > 0 )); do
     esac
     shift
 done
+
+check_disk_space
 
 PLATFORM="$(detect_platform)"
 
@@ -172,6 +282,12 @@ case "${PLATFORM}" in
         "${POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "${WINDOWS_SCRIPT}" ${WINDOWS_ARGS[@]+"${WINDOWS_ARGS[@]}"}
         ;;
 esac
+
+if ! mb_check_only && mb_have_cmd rustup; then
+    install_components
+    verify_toolchain
+    bootstrap_dependencies
+fi
 
 if mb_check_only; then
     mb_ok "environment check finished"

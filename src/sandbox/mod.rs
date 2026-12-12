@@ -18,6 +18,19 @@ pub struct ResourceLimits {
     pub memory_mb: Option<u64>,
 }
 
+impl From<&ResourceLimits> for ResourceLimits {
+    fn from(value: &ResourceLimits) -> Self {
+        value.clone()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxVolumeMount {
+    pub name: String,
+    pub source: std::path::PathBuf,
+    pub destination: std::path::PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct SandboxEnv {
     pub workspace_dir: std::path::PathBuf,

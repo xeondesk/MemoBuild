@@ -4,7 +4,8 @@ use super::ArtifactStorage;
 
 /// Google Cloud Storage backed artifact storage.
 ///
-/// Authentication is handled via Application Default Credentials (ADC) — set `GOOGLE_APPLICATION_CREDENTIALS`
+/// Wraps the `google-cloud-storage` crate. Authentication is handled via
+/// Application Default Credentials (ADC) — set `GOOGLE_APPLICATION_CREDENTIALS`
 /// or run on GCE/GKE with a service account.
 pub struct GcsStorage {
     bucket: String,

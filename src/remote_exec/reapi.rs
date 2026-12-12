@@ -28,9 +28,10 @@ use memobuild::v1::{
     action_result, execute_response, ActionResult as ProtoActionResult, BatchReadBlobsRequest,
     BatchReadBlobsResponse, BatchUpdateBlobsRequest, BatchUpdateBlobsResponse, Blob, BlobDigest,
     ExecuteRequest, ExecuteResponse, ExecutionInfo, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GetActionResultRequest, GetExecutionStreamInfoRequest,
-    GetExecutionStreamInfoResponse, GetTreeRequest, GetTreeResponse, UpdateActionResultRequest,
-    UpdateActionResultResponse, WaitExecutionRequest,
+    FindMissingBlobsResponse, GetActionResultRequest, GetCapabilitiesRequest,
+    GetCapabilitiesResponse, GetExecutionStreamInfoRequest, GetExecutionStreamInfoResponse,
+    GetTreeRequest, GetTreeResponse, UpdateActionResultRequest, UpdateActionResultResponse,
+    WaitExecutionRequest,
 };
 
 /// REAPI-compatible Execution Service
@@ -38,6 +39,7 @@ pub struct ReapiExecutionService {
     scheduler: Arc<dyn RemoteExecutor>,
     cache: Arc<dyn RemoteCache>,
     active_executions: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    execution_results: Arc<RwLock<HashMap<String, crate::remote_exec::ActionResult>>>,
 }
 
 impl ReapiExecutionService {
@@ -46,12 +48,40 @@ impl ReapiExecutionService {
             scheduler,
             cache,
             active_executions: Arc::new(RwLock::new(HashMap::new())),
+            execution_results: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
 
 fn action_result_cache_key(action_digest: &str) -> String {
     format!("reapi-action-result/{}", action_digest)
+}
+
+fn format_digest(digest: &Digest) -> String {
+    format!("{}/{}", digest.hash, digest.size_bytes)
+}
+
+fn parse_digest(value: &str) -> Result<Digest, Status> {
+    let (hash, size_bytes) = value
+        .rsplit_once('/')
+        .ok_or_else(|| Status::invalid_argument("Invalid output digest format"))?;
+    if hash.is_empty() {
+        return Err(Status::invalid_argument(
+            "Output digest hash must not be empty",
+        ));
+    }
+    let size_bytes = size_bytes
+        .parse::<i64>()
+        .map_err(|_| Status::invalid_argument("Invalid output digest size"))?;
+    if size_bytes < 0 {
+        return Err(Status::invalid_argument(
+            "Output digest size must not be negative",
+        ));
+    }
+    Ok(Digest {
+        hash: hash.to_string(),
+        size_bytes,
+    })
 }
 
 async fn get_cached_action_result(
@@ -109,21 +139,23 @@ impl ExecutionService for ReapiExecutionService {
         };
 
         // Check cached action result first
-        if let Ok(Some(cached_result)) =
-            get_cached_action_result(&self.cache, &action_digest.hash).await
-        {
-            let response = ExecuteResponse {
-                output: Some(execute_response::Output::ExitCode(
-                    execute_response::ExitCode {
-                        exit_code: cached_result.exit_code,
-                    },
-                )),
-            };
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            tx.send(Ok(response)).await.unwrap();
-            return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-                rx,
-            )));
+        if !req.skip_cache_lookup {
+            if let Ok(Some(cached_result)) =
+                get_cached_action_result(&self.cache, &action_digest.hash).await
+            {
+                let response = ExecuteResponse {
+                    output: Some(execute_response::Output::ExitCode(
+                        execute_response::ExitCode {
+                            exit_code: cached_result.exit_code,
+                        },
+                    )),
+                };
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.send(Ok(response)).await.unwrap();
+                return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )));
+            }
         }
 
         // Create execution request
@@ -149,6 +181,7 @@ impl ExecutionService for ReapiExecutionService {
         let scheduler = self.scheduler.clone();
         let cache = self.cache.clone();
         let active_executions = self.active_executions.clone();
+        let execution_results = self.execution_results.clone();
         let execution_id_clone = execution_id.clone();
 
         let handle = tokio::spawn(async move {
@@ -165,6 +198,7 @@ impl ExecutionService for ReapiExecutionService {
                             worker_completed_timestamp_ns: 0,
                             input_fetch_duration_ns: 0,
                             output_upload_duration_ns: 0,
+                            operation_name: execution_id_clone.clone(),
                         },
                     )),
                 }))
@@ -216,6 +250,10 @@ impl ExecutionService for ReapiExecutionService {
                             &serde_json::to_vec(&result).unwrap_or_default(),
                         )
                         .await;
+
+                    // Store execution result for reconnect support
+                    let mut results = execution_results.write().await;
+                    results.insert(execution_id_clone.clone(), result.clone());
                 }
                 Err(e) => {
                     let _ = tx
@@ -240,10 +278,65 @@ impl ExecutionService for ReapiExecutionService {
 
     async fn wait_execution(
         &self,
-        _request: Request<WaitExecutionRequest>,
+        request: Request<WaitExecutionRequest>,
     ) -> Result<Response<Self::ExecuteStream>, Status> {
-        // TODO: Implement reconnect support
-        Err(Status::unimplemented("WaitExecution not implemented"))
+        let operation_name = request.into_inner().operation_name;
+
+        // Wait for active execution to finish, if still running.
+        let handle = {
+            let mut executions = self.active_executions.write().await;
+            executions.remove(&operation_name)
+        };
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+
+        // Retrieve stored result.
+        let stored = {
+            let results = self.execution_results.read().await;
+            results.get(&operation_name).cloned()
+        };
+
+        match stored {
+            Some(result) => {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                if !result.stdout_raw.is_empty() {
+                    let _ = tx
+                        .send(Ok(ExecuteResponse {
+                            output: Some(execute_response::Output::Stdout(
+                                execute_response::Stdout {
+                                    data: result.stdout_raw.clone(),
+                                },
+                            )),
+                        }))
+                        .await;
+                }
+                if !result.stderr_raw.is_empty() {
+                    let _ = tx
+                        .send(Ok(ExecuteResponse {
+                            output: Some(execute_response::Output::Stderr(
+                                execute_response::Stderr {
+                                    data: result.stderr_raw.clone(),
+                                },
+                            )),
+                        }))
+                        .await;
+                }
+                let _ = tx
+                    .send(Ok(ExecuteResponse {
+                        output: Some(execute_response::Output::ExitCode(
+                            execute_response::ExitCode {
+                                exit_code: result.exit_code,
+                            },
+                        )),
+                    }))
+                    .await;
+                Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+            }
+            None => Err(Status::not_found("Execution not found")),
+        }
     }
 
     async fn get_execution_stream_info(
@@ -254,12 +347,60 @@ impl ExecutionService for ReapiExecutionService {
 
         let executions = self.active_executions.read().await;
         let done = !executions.contains_key(&operation_name);
+        drop(executions);
+
+        let result = if done {
+            let stored = {
+                let results = self.execution_results.read().await;
+                results.get(&operation_name).cloned()
+            };
+            stored.map(|r| {
+                let stdout_digest = sha2::Sha256::digest(&r.stdout_raw);
+                let stderr_digest = sha2::Sha256::digest(&r.stderr_raw);
+                ProtoActionResult {
+                    action_digest: String::new(),
+                    exit_code: r.exit_code,
+                    stdout: Some(action_result::StdoutFile {
+                        digest: format!("sha256:{}", hex::encode(stdout_digest)),
+                        size: r.stdout_raw.len() as i64,
+                    }),
+                    stderr: Some(action_result::StderrFile {
+                        digest: format!("sha256:{}", hex::encode(stderr_digest)),
+                        size: r.stderr_raw.len() as i64,
+                    }),
+                    execution_info: Some(ExecutionInfo {
+                        input_fetch_completed_timestamp: r
+                            .execution_metadata
+                            .worker_start_timestamp
+                            .unwrap_or(0),
+                        execution_completed_timestamp: r
+                            .execution_metadata
+                            .worker_completed_timestamp
+                            .unwrap_or(0),
+                        execution_worker: r.execution_metadata.worker_id,
+                    }),
+                    message_cache_info: None,
+                    output_files: r
+                        .output_files
+                        .iter()
+                        .map(|(path, digest)| action_result::OutputFile {
+                            path: path.clone(),
+                            digest: format_digest(digest),
+                            size: digest.size_bytes,
+                            is_executable: false,
+                        })
+                        .collect(),
+                }
+            })
+        } else {
+            None
+        };
 
         Ok(Response::new(GetExecutionStreamInfoResponse {
             operation_name,
             done,
             error: String::new(),
-            result: None, // TODO: Return cached result if done
+            result,
         }))
     }
 }
@@ -310,6 +451,16 @@ impl CacheService for ReapiCacheService {
                         execution_worker: result.execution_metadata.worker_id,
                     }),
                     message_cache_info: None,
+                    output_files: result
+                        .output_files
+                        .iter()
+                        .map(|(path, digest)| action_result::OutputFile {
+                            path: path.clone(),
+                            digest: format_digest(digest),
+                            size: digest.size_bytes,
+                            is_executable: false,
+                        })
+                        .collect(),
                 };
 
                 Ok(Response::new(proto_result))
@@ -328,8 +479,13 @@ impl CacheService for ReapiCacheService {
             .action_result
             .ok_or_else(|| Status::invalid_argument("Missing action result"))?;
 
+        let mut output_files = HashMap::new();
+        for f in &proto_result.output_files {
+            output_files.insert(f.path.clone(), parse_digest(&f.digest)?);
+        }
+
         let result = ActionResult {
-            output_files: HashMap::new(),
+            output_files,
             exit_code: proto_result.exit_code,
             stdout_raw: Vec::new(),
             stderr_raw: Vec::new(),
@@ -456,11 +612,43 @@ impl CacheService for ReapiCacheService {
         Ok(Response::new(BatchUpdateBlobsResponse { blob_digests }))
     }
 
+    async fn get_capabilities(
+        &self,
+        _request: Request<GetCapabilitiesRequest>,
+    ) -> Result<Response<GetCapabilitiesResponse>, Status> {
+        Ok(Response::new(GetCapabilitiesResponse {
+            digest_functions: vec!["sha256".to_string()],
+            supports_batch_read: true,
+            supports_batch_update: true,
+            supports_tree: false,
+        }))
+    }
+
     async fn get_tree(
         &self,
         _request: Request<GetTreeRequest>,
     ) -> Result<Response<GetTreeResponse>, Status> {
         // TODO: Implement directory tree traversal
         Err(Status::unimplemented("GetTree not implemented"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_digest_encoding_round_trips() {
+        let digest = Digest {
+            hash: "abc123".to_string(),
+            size_bytes: 42,
+        };
+        assert_eq!(parse_digest(&format_digest(&digest)).unwrap(), digest);
+    }
+
+    #[test]
+    fn output_digest_parser_rejects_invalid_sizes() {
+        assert!(parse_digest("abc").is_err());
+        assert!(parse_digest("abc/-1").is_err());
     }
 }

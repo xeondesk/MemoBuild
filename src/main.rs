@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::{env, fs};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use hex::encode as hex_encode;
 use memobuild::{
     audit, cache, core, docker, executor, export, logging, sbom, server, slsa, verify,
@@ -11,6 +11,8 @@ use memobuild::{
 use sha2::{Digest, Sha256};
 use tokio_postgres::NoTls;
 use uuid::Uuid;
+
+mod cli_state;
 
 #[derive(Parser)]
 #[command(name = "memobuild")]
@@ -51,6 +53,14 @@ enum Commands {
         /// Use a specific sandbox runtime (local, containerd)
         #[arg(long)]
         sandbox: Option<String>,
+
+        /// Select a configured builder
+        #[arg(long)]
+        builder: Option<String>,
+
+        /// Mount a named volume in the containerd build (NAME:/DESTINATION)
+        #[arg(long = "volume", value_name = "NAME:/DESTINATION")]
+        volumes: Vec<String>,
 
         /// Use remote execution via scheduler
         #[arg(long)]
@@ -202,6 +212,140 @@ enum Commands {
         #[arg(long, env = "DATABASE_URL")]
         database_url: Option<String>,
     },
+    /// Manage named builders
+    Builder {
+        #[command(subcommand)]
+        command: BuilderCommand,
+    },
+    /// Save, restore, list, and remove build-state snapshots
+    Checkpoint {
+        #[command(subcommand)]
+        command: CheckpointCommand,
+    },
+    /// List and describe available commands
+    #[command(name = "commands")]
+    CommandList,
+    /// Generate shell completion scripts
+    Completion {
+        /// Shell to generate completion for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Manage persistent build volumes
+    Volume {
+        #[command(subcommand)]
+        command: VolumeCommand,
+    },
+    /// Show or clean MemoBuild system data
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
+    /// Inspect a named MemoBuild resource
+    Inspect {
+        #[arg(value_enum)]
+        resource: InspectResource,
+        name: String,
+        /// Print JSON instead of human-readable output
+        #[arg(long, value_enum, default_value = "pretty")]
+        format: InspectFormat,
+    },
+}
+
+#[derive(Subcommand)]
+enum BuilderCommand {
+    /// Create a builder
+    Create {
+        name: String,
+        #[arg(long, default_value = "local")]
+        driver: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// List configured builders
+    List,
+    /// Show a builder configuration
+    Inspect { name: Option<String> },
+    /// Select the default builder
+    Use { name: String },
+    /// Remove a builder configuration
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum CheckpointCommand {
+    /// Snapshot a directory as a named checkpoint
+    Save {
+        name: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// List saved checkpoints
+    List,
+    /// Restore a checkpoint into a new directory
+    Restore {
+        name: String,
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Remove a checkpoint
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum VolumeCommand {
+    /// Create a named volume
+    Create { name: String },
+    /// List named volumes
+    List,
+    /// Show volume details
+    Inspect { name: String },
+    /// Remove a named volume
+    Remove { name: String },
+    /// Remove all named volumes
+    Prune {
+        /// Confirm deletion of all volume data
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SystemCommand {
+    /// Show installation, cache, and builder information
+    Info,
+    /// Show disk usage
+    Df,
+    /// Remove selected cache and state data
+    Prune {
+        #[arg(long)]
+        cache: bool,
+        #[arg(long)]
+        volumes: bool,
+        #[arg(long)]
+        checkpoints: bool,
+        /// Preview selected removals without changing data
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm deletion without an interactive prompt
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InspectResource {
+    Builder,
+    Build,
+    Checkpoint,
+    Image,
+    Volume,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InspectFormat {
+    Pretty,
+    Json,
 }
 
 #[tokio::main]
@@ -222,8 +366,33 @@ async fn main() -> Result<()> {
             reproducible,
             dry_run,
             sandbox,
+            builder,
+            volumes,
             remote_exec,
         } => {
+            let builder_config = select_builder(builder)?;
+            let mut sandbox = sandbox;
+            let mut scheduler_url = None;
+            let mut containerd_socket = None;
+            let mut remote_exec = remote_exec;
+            if let Some(config) = builder_config {
+                match config.driver.as_str() {
+                    "local" | "containerd" => {
+                        if sandbox.is_none() {
+                            sandbox = Some(config.driver.clone());
+                        }
+                        if config.driver == "containerd" {
+                            containerd_socket = config.endpoint;
+                        }
+                    }
+                    "remote" => {
+                        remote_exec = true;
+                        scheduler_url = config.endpoint;
+                    }
+                    driver => anyhow::bail!("Unsupported configured builder driver '{driver}'"),
+                }
+            }
+            let volume_mounts = resolve_volume_mounts(&volumes)?;
             run_build(
                 path,
                 file,
@@ -232,6 +401,9 @@ async fn main() -> Result<()> {
                 dry_run,
                 sandbox,
                 remote_exec,
+                scheduler_url,
+                containerd_socket,
+                volume_mounts,
             )
             .await
         }
@@ -328,7 +500,400 @@ async fn main() -> Result<()> {
             postgres,
             database_url,
         } => start_cluster_server(port, node_id, peers, postgres, database_url).await,
+        Commands::Builder { command } => run_builder_command(command),
+        Commands::Checkpoint { command } => run_checkpoint_command(command),
+        Commands::CommandList => run_command_list(),
+        Commands::Completion { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "memobuild",
+                &mut std::io::stdout(),
+            );
+            Ok(())
+        }
+        Commands::Volume { command } => run_volume_command(command),
+        Commands::System { command } => run_system_command(command),
+        Commands::Inspect {
+            resource,
+            name,
+            format,
+        } => run_inspect(resource, &name, format),
     }
+}
+
+fn select_builder(name: Option<String>) -> Result<Option<cli_state::BuilderConfig>> {
+    let state = cli_state::CliState::open_default()?;
+    let name = name
+        .as_deref()
+        .or_else(|| state.active_builder())
+        .map(str::to_string);
+    match name {
+        Some(name) => state
+            .builder(&name)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("Configured builder '{name}' does not exist")),
+        None => Ok(None),
+    }
+}
+
+fn resolve_volume_mounts(
+    specifications: &[String],
+) -> Result<Vec<memobuild::sandbox::SandboxVolumeMount>> {
+    if specifications.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let state = cli_state::CliState::open_default()?;
+    specifications
+        .iter()
+        .map(|specification| {
+            let (name, destination) = specification.split_once(':').with_context(|| {
+                format!("Invalid volume '{specification}'; expected NAME:/DESTINATION")
+            })?;
+            let destination = PathBuf::from(destination);
+            if !destination.is_absolute()
+                || destination == Path::new("/")
+                || destination == Path::new("/workspace")
+                || destination.starts_with("/proc")
+                || destination.starts_with("/dev")
+                || destination
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir)
+                || destination.to_string_lossy().contains(',')
+            {
+                anyhow::bail!(
+                    "Invalid destination for volume '{name}': {}",
+                    destination.display()
+                );
+            }
+            let source = state.volume_path(name)?.canonicalize()?;
+            Ok(memobuild::sandbox::SandboxVolumeMount {
+                name: name.to_string(),
+                source,
+                destination,
+            })
+        })
+        .collect()
+}
+
+fn run_builder_command(command: BuilderCommand) -> Result<()> {
+    let mut state = cli_state::CliState::open_default()?;
+    match command {
+        BuilderCommand::Create {
+            name,
+            driver,
+            endpoint,
+        } => {
+            state.create_builder(&name, &driver, endpoint)?;
+            println!("Builder '{name}' created");
+        }
+        BuilderCommand::List => {
+            for builder in state.builders() {
+                let active = if state.active_builder() == Some(builder.name.as_str()) {
+                    " (active)"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}\t{}{}\t{}",
+                    builder.name,
+                    builder.driver,
+                    active,
+                    builder.endpoint.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        BuilderCommand::Inspect { name } => {
+            let name = name
+                .or_else(|| state.active_builder().map(str::to_string))
+                .context("No builder name supplied and no active builder is selected")?;
+            let builder = state
+                .builder(&name)
+                .with_context(|| format!("Builder '{name}' does not exist"))?;
+            println!("{}", serde_json::to_string_pretty(builder)?);
+        }
+        BuilderCommand::Use { name } => {
+            state.use_builder(&name)?;
+            println!("Builder '{name}' is now active");
+        }
+        BuilderCommand::Remove { name } => {
+            state.remove_builder(&name)?;
+            println!("Builder '{name}' removed");
+        }
+    }
+    Ok(())
+}
+
+fn run_checkpoint_command(command: CheckpointCommand) -> Result<()> {
+    let mut state = cli_state::CliState::open_default()?;
+    match command {
+        CheckpointCommand::Save { name, path } => {
+            state.save_checkpoint(&name, &path)?;
+            println!("Checkpoint '{name}' saved");
+        }
+        CheckpointCommand::List => {
+            for checkpoint in state.checkpoints() {
+                let path = state.root().join("checkpoints").join(&checkpoint.name);
+                let size = cli_state::directory_size(&path)?;
+                println!(
+                    "{}\t{}\t{} bytes",
+                    checkpoint.name, checkpoint.created_at, size
+                );
+            }
+        }
+        CheckpointCommand::Restore { name, path } => {
+            state.restore_checkpoint(&name, &path)?;
+            println!("Checkpoint '{name}' restored to {}", path.display());
+        }
+        CheckpointCommand::Remove { name } => {
+            state.remove_checkpoint(&name)?;
+            println!("Checkpoint '{name}' removed");
+        }
+    }
+    Ok(())
+}
+
+fn run_volume_command(command: VolumeCommand) -> Result<()> {
+    let state = cli_state::CliState::open_default()?;
+    match command {
+        VolumeCommand::Create { name } => {
+            let path = state.create_volume(&name)?;
+            println!("Volume '{name}' created at {}", path.display());
+        }
+        VolumeCommand::List => {
+            for path in state.volumes()? {
+                let name = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .context("Volume directory has an invalid name")?;
+                println!("{name}\t{} bytes", cli_state::directory_size(&path)?);
+            }
+        }
+        VolumeCommand::Inspect { name } => {
+            let path = state.volume_path(&name)?;
+            println!(
+                "{}\t{}\t{} bytes",
+                name,
+                path.display(),
+                cli_state::directory_size(&path)?
+            );
+        }
+        VolumeCommand::Remove { name } => {
+            state.remove_volume(&name)?;
+            println!("Volume '{name}' removed");
+        }
+        VolumeCommand::Prune { force } => {
+            if !force {
+                anyhow::bail!("Volume prune is destructive; rerun with --force");
+            }
+            let removed = state.remove_all_volumes()?;
+            println!("Removed {removed} volume(s)");
+        }
+    }
+    Ok(())
+}
+
+fn run_system_command(command: SystemCommand) -> Result<()> {
+    let mut state = cli_state::CliState::open_default()?;
+    let cache_dir = cache_directory()?;
+    match command {
+        SystemCommand::Info => {
+            println!("MemoBuild {}", env!("CARGO_PKG_VERSION"));
+            println!("State directory: {}", state.root().display());
+            println!("Cache directory: {}", cache_dir.display());
+            println!(
+                "Active builder: {}",
+                state.active_builder().unwrap_or("(default local)")
+            );
+        }
+        SystemCommand::Df => {
+            println!(
+                "Cache\t{} bytes\t{}",
+                cli_state::directory_size(&cache_dir)?,
+                cache_dir.display()
+            );
+            let checkpoints = state.root().join("checkpoints");
+            println!(
+                "Checkpoints\t{} bytes\t{}",
+                cli_state::directory_size(&checkpoints)?,
+                checkpoints.display()
+            );
+            let volumes = state.volumes_dir();
+            println!(
+                "Volumes\t{} bytes\t{}",
+                cli_state::directory_size(&volumes)?,
+                volumes.display()
+            );
+        }
+        SystemCommand::Prune {
+            cache,
+            volumes,
+            checkpoints,
+            dry_run,
+            force,
+        } => {
+            if !cache && !volumes && !checkpoints {
+                anyhow::bail!("Select at least one of --cache, --volumes, or --checkpoints");
+            }
+            if !force && !dry_run {
+                anyhow::bail!("System prune is destructive; rerun with --force");
+            }
+            if cache {
+                let files = cache_artifact_files(&cache_dir)?;
+                let bytes = files.iter().try_fold(0u64, |total, path| {
+                    Ok::<u64, anyhow::Error>(total.saturating_add(fs::metadata(path)?.len()))
+                })?;
+                if dry_run {
+                    println!("Would remove {} cache files ({bytes} bytes)", files.len());
+                } else {
+                    for path in &files {
+                        fs::remove_file(path).with_context(|| {
+                            format!("Failed to remove cache entry {}", path.display())
+                        })?;
+                    }
+                    println!("Removed {} cache files ({bytes} bytes)", files.len());
+                }
+            }
+            if volumes {
+                let paths = state.volumes()?;
+                let bytes = paths.iter().try_fold(0u64, |total, path| {
+                    Ok::<u64, anyhow::Error>(total.saturating_add(cli_state::directory_size(path)?))
+                })?;
+                if dry_run {
+                    println!("Would remove {} volume(s) ({bytes} bytes)", paths.len());
+                } else {
+                    let count = state.remove_all_volumes()?;
+                    println!("Removed {count} volume(s) ({bytes} bytes)");
+                }
+            }
+            if checkpoints {
+                let paths = state
+                    .checkpoints()
+                    .map(|checkpoint| state.root().join("checkpoints").join(&checkpoint.name))
+                    .collect::<Vec<_>>();
+                let bytes = paths.iter().try_fold(0u64, |total, path| {
+                    Ok::<u64, anyhow::Error>(total.saturating_add(cli_state::directory_size(path)?))
+                })?;
+                if dry_run {
+                    println!("Would remove {} checkpoint(s) ({bytes} bytes)", paths.len());
+                } else {
+                    let count = state.remove_all_checkpoints()?;
+                    println!("Removed {count} checkpoint(s) ({bytes} bytes)");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_inspect(resource: InspectResource, name: &str, format: InspectFormat) -> Result<()> {
+    let state = cli_state::CliState::open_default()?;
+    let value = match resource {
+        InspectResource::Builder => {
+            let builder = state
+                .builder(name)
+                .with_context(|| format!("Builder '{name}' does not exist"))?;
+            serde_json::to_value(builder)?
+        }
+        InspectResource::Build => {
+            let build = state
+                .build(name)
+                .with_context(|| format!("Build '{name}' does not exist"))?;
+            serde_json::to_value(build)?
+        }
+        InspectResource::Checkpoint => {
+            let checkpoint = state
+                .checkpoint(name)
+                .with_context(|| format!("Checkpoint '{name}' does not exist"))?;
+            let path = state.root().join("checkpoints").join(name);
+            serde_json::json!({
+                "name": checkpoint.name,
+                "created_at": checkpoint.created_at,
+                "path": path,
+                "size_bytes": cli_state::directory_size(&path)?,
+            })
+        }
+        InspectResource::Image => {
+            let build = state
+                .latest_image_build(name)
+                .with_context(|| format!("No recorded build exists for image '{name}'"))?;
+            serde_json::json!({
+                "name": &build.image,
+                "digest": &build.digest,
+                "last_build_id": &build.id,
+                "output_dir": &build.output_dir,
+            })
+        }
+        InspectResource::Volume => {
+            let path = state.volume_path(name)?;
+            serde_json::json!({
+                "name": name,
+                "path": path,
+                "size_bytes": cli_state::directory_size(&path)?,
+            })
+        }
+    };
+    match format {
+        InspectFormat::Pretty => println!("{}", serde_json::to_string_pretty(&value)?),
+        InspectFormat::Json => println!("{}", serde_json::to_string(&value)?),
+    }
+    Ok(())
+}
+
+fn run_command_list() -> Result<()> {
+    fn list(command: &clap::Command, depth: usize) {
+        for subcommand in command.get_subcommands() {
+            let description = subcommand
+                .get_about()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            println!(
+                "{}{}{}",
+                "  ".repeat(depth),
+                subcommand.get_name(),
+                if description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" - {description}")
+                }
+            );
+            list(subcommand, depth + 1);
+        }
+    }
+    list(&Cli::command(), 0);
+    Ok(())
+}
+
+fn cache_directory() -> Result<PathBuf> {
+    if let Ok(path) = env::var("MEMOBUILD_CACHE_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .context("HOME or USERPROFILE environment variable not set")?;
+    Ok(PathBuf::from(home).join(".memobuild").join("cache"))
+}
+
+fn cache_artifact_files(cache_dir: &Path) -> Result<Vec<PathBuf>> {
+    if !cache_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == "index.json"
+            || path.extension().and_then(|extension| extension.to_str()) == Some("bin")
+        {
+            if entry.file_type()?.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 async fn run_build(
@@ -339,10 +904,20 @@ async fn run_build(
     dry_run: bool,
     sandbox_type: Option<String>,
     remote_exec: bool,
+    scheduler_url: Option<String>,
+    _containerd_socket: Option<String>,
+    _volume_mounts: Vec<memobuild::sandbox::SandboxVolumeMount>,
 ) -> Result<()> {
+    let selected_sandbox = sandbox_type.as_deref().unwrap_or("local");
+    if !_volume_mounts.is_empty() && selected_sandbox != "containerd" {
+        anyhow::bail!("Build volumes currently require --sandbox containerd");
+    }
+
     println!("🚀 MemoBuild Engine Starting...");
 
     let build_id = Uuid::new_v4().to_string();
+    let image_name = "memobuild-demo:latest";
+    println!("Build ID: {build_id}");
     let audit_logger = audit::AuditLogger::new();
     audit::log_build_event(&audit_logger, &build_id, "started");
 
@@ -356,6 +931,12 @@ async fn run_build(
 
     println!("📄 Parsing Dockerfile...");
     let instructions = docker::parser::parse_dockerfile(&dockerfile);
+    let _containerd_image = instructions
+        .iter()
+        .find_map(|instruction| match instruction {
+            docker::parser::Instruction::From(image) => Some(image.clone()),
+            _ => None,
+        });
 
     println!("📊 Building DAG for context: {}...", context_dir.display());
     let mut graph = docker::dag::build_graph_from_instructions(instructions, context_dir.clone());
@@ -413,22 +994,38 @@ async fn run_build(
         context_dir.clone(),
     )));
 
-    if let Some(st) = sandbox_type {
-        if st.as_str() == "containerd" {
+    match sandbox_type.as_deref().unwrap_or("local") {
+        "local" => {}
+        "containerd" => {
             #[cfg(feature = "containerd")]
             {
-                let sandbox = Arc::new(memobuild::sandbox::containerd::ContainerdSandbox::new(
-                    "memobuild",
-                    "/run/containerd/containerd.sock",
-                ));
+                let sandbox = Arc::new(
+                    memobuild::sandbox::containerd::ContainerdSandbox::new(
+                        "memobuild",
+                        _containerd_socket
+                            .as_deref()
+                            .unwrap_or("/run/containerd/containerd.sock"),
+                    )
+                    .with_workspace_dir(context_dir.clone())
+                    .with_image(
+                        _containerd_image
+                            .as_deref()
+                            .unwrap_or("docker.io/library/alpine:latest"),
+                    )
+                    .with_volume_mounts(_volume_mounts),
+                );
                 executor = executor.with_sandbox(sandbox);
             }
+            #[cfg(not(feature = "containerd"))]
+            anyhow::bail!("Containerd sandbox is not enabled. Build with --features containerd");
         }
+        other => anyhow::bail!("Unsupported sandbox type '{other}' (expected local or containerd)"),
     }
 
     // Configure remote execution if requested
     if remote_exec {
-        if let Ok(scheduler_url) = std::env::var("MEMOBUILD_SCHEDULER_URL") {
+        let scheduler_url = scheduler_url.or_else(|| env::var("MEMOBUILD_SCHEDULER_URL").ok());
+        if let Some(scheduler_url) = scheduler_url {
             let remote_client = Arc::new(memobuild::remote_exec::client::RemoteExecClient::new(
                 &scheduler_url,
             ));
@@ -451,13 +1048,13 @@ async fn run_build(
         .await;
 
     println!("📦 Exporting OCI Image...");
-    let output_dir = export::export_image(&graph, "memobuild-demo:latest", reproducible)?;
+    let output_dir = export::export_image(&graph, image_name, reproducible)?;
 
     let image_digest = compute_image_digest(&output_dir)?;
     let sbom_generator = sbom::SbomGenerator::new(Some("NRELabs".to_string()));
     let sbom_path = output_dir.join("sbom.json");
     let sbom = sbom_generator.generate_from_context(
-        "memobuild-demo:latest",
+        image_name,
         &image_digest,
         &context_dir,
         &PathBuf::from(&dockerfile_path),
@@ -469,7 +1066,7 @@ async fn run_build(
     let provenance = provenance_generator.generate_provenance(
         &format!("git+file://{}", context_dir.display()),
         &image_digest,
-        "oci://memobuild-demo:latest",
+        &format!("oci://{image_name}"),
         &image_digest,
         &slsa::InvocationParams::default(),
     )?;
@@ -482,6 +1079,17 @@ async fn run_build(
     );
 
     audit::log_build_event(&audit_logger, &build_id, "completed");
+
+    let mut cli_state = cli_state::CliState::open_default()?;
+    cli_state.record_build(cli_state::BuildRecord {
+        id: build_id.clone(),
+        created_at: chrono::Utc::now().timestamp_millis(),
+        image: image_name.to_string(),
+        digest: image_digest,
+        context: context_dir.clone(),
+        output_dir: output_dir.clone(),
+        duration_ms: duration.as_millis() as u64,
+    })?;
 
     if push {
         let registry_url =
@@ -916,3 +1524,100 @@ fn parse_postgres_url(url: &str) -> Result<memobuild::scalable_db::PostgresConfi
 }
 
 use colored::*;
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_new_nested_commands() {
+        assert!(Cli::try_parse_from([
+            "memobuild",
+            "builder",
+            "create",
+            "remote-ci",
+            "--driver",
+            "remote",
+            "--endpoint",
+            "http://localhost:9000",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "memobuild",
+            "checkpoint",
+            "restore",
+            "before-build",
+            "--path",
+            "restored",
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["memobuild", "system", "prune", "--cache", "--dry-run",]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "memobuild",
+            "inspect",
+            "volume",
+            "artifacts",
+            "--format",
+            "json",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["memobuild", "inspect", "image", "demo:latest"]).is_ok());
+    }
+
+    #[test]
+    fn parses_repeatable_build_volume_mounts() {
+        let cli = Cli::try_parse_from([
+            "memobuild",
+            "build",
+            "--sandbox",
+            "containerd",
+            "--volume",
+            "cargo-cache:/root/.cargo",
+            "--volume",
+            "npm-cache:/root/.npm",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Build { volumes, .. } => assert_eq!(
+                volumes,
+                vec![
+                    "cargo-cache:/root/.cargo".to_string(),
+                    "npm-cache:/root/.npm".to_string()
+                ]
+            ),
+            _ => panic!("expected build command"),
+        }
+    }
+
+    #[test]
+    fn completion_is_generated_from_cli_definition() {
+        let mut command = Cli::command();
+        let mut output = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Bash,
+            &mut command,
+            "memobuild",
+            &mut output,
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("builder"));
+        assert!(output.contains("checkpoint"));
+        assert!(output.contains("volume"));
+    }
+
+    #[test]
+    fn cache_prune_targets_only_top_level_cache_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path();
+        fs::write(cache_dir.join("index.json"), "{}").unwrap();
+        fs::write(cache_dir.join("artifact.bin"), "data").unwrap();
+        fs::create_dir(cache_dir.join("other")).unwrap();
+        fs::write(cache_dir.join("other/nested.bin"), "nested").unwrap();
+
+        let files = cache_artifact_files(cache_dir).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|path| path.exists()));
+    }
+}

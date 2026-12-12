@@ -12,3 +12,10 @@ Dockerfile.ext
 file1.txt
 data/
 dist/
+.env
+
+# Local install artifacts
+bin/
+*.log
+.memobuild-cache/
+.memobuild-cluster/

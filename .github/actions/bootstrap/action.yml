@@ -1,0 +1,49 @@
+name: Bootstrap
+description: Bootstrap all Rust tools and dependencies
+
+inputs:
+  rust-version:
+    description: "Rust toolchain version (must match rust-toolchain.toml)"
+    required: false
+    default: "1.92.0"
+
+  use-cargo-cache:
+    description: "Restore and save Cargo dependency and build caches"
+    required: false
+    default: "true"
+
+  cache-key-prefix:
+    description: "Prefix all Rust cache keys with this value"
+    required: false
+    default: "rust-starter"
+
+outputs:
+  cache-hit:
+    description: "Whether an exact Rust cache entry was restored"
+    value: ${{ steps.rust-cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Configure Rust environment
+      uses: ./.github/actions/setup-environment
+
+    - name: Setup Rust
+      uses: ./.github/actions/setup-rust
+      with:
+        toolchain: ${{ inputs.rust-version }}
+
+    - name: Restore Cargo cache
+      id: rust-cache
+      if: inputs.use-cargo-cache == 'true'
+      uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: ${{ inputs.cache-key-prefix }}
+        cache-targets: "true"
+        cache-bin: "true"
+
+    - name: Bootstrap Cargo dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo fetch --locked
